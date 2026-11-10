@@ -6,6 +6,7 @@ import {
   anonymousOwnerForNavigation,
   type NavigationIdentity,
 } from '@/lib/server/identity/navigation';
+import { SESSION_COOKIE_NAME } from '@/lib/sso/claims';
 
 /**
  * Let the request through, carrying the anonymous owner a page request
@@ -28,6 +29,10 @@ export async function middleware(request: NextRequest) {
   // This machine-only route verifies its own signed gateway request in Node.
   if (pathname === '/api/sandbox/preview/resolve') return NextResponse.next();
 
+  // Space Agent calls this with a Bearer launch JWT. The route verifies it;
+  // an ACCESS_CODE cookie is not part of that contract.
+  if (pathname === '/api/classroom/launch-list') return NextResponse.next();
+
   // Return an actual server-side 404 when either half of the workbench is off.
   // Edge middleware cannot reliably inspect server-only deployment variables,
   // so it enforces the public gate and leaves the complete runtime/database
@@ -40,12 +45,15 @@ export async function middleware(request: NextRequest) {
   }
 
   // One anonymous owner per browser, established on the page response before
-  // any API request can mint its own.
-  const identity = anonymousOwnerForNavigation({
-    method: request.method,
-    headers: request.headers,
-    pathname,
-  });
+  // any API request can mint its own. A Space Agent session is already an
+  // owner, so that request does not also mint an anonymous cookie.
+  const identity = request.cookies.get(SESSION_COOKIE_NAME)?.value
+    ? undefined
+    : anonymousOwnerForNavigation({
+        method: request.method,
+        headers: request.headers,
+        pathname,
+      });
 
   const accessCode = process.env.ACCESS_CODE;
   if (!accessCode) {

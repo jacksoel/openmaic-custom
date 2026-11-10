@@ -1,0 +1,90 @@
+import { NextRequest, NextResponse } from 'next/server';
+
+import { LAUNCH_AUDIENCE, LAUNCH_ISSUER, SESSION_COOKIE_NAME } from '@/lib/sso/claims';
+import { buildSessionCookieOptions, mintSessionJwtFromLaunchPayload } from '@/lib/sso/cookies';
+import { isJtiRevoked, revokeJti } from '@/lib/sso/denylist';
+import { resolvePrimaryRole } from '@/lib/sso/groups';
+import { verifyHs256Jwt } from '@/lib/sso/jwt';
+import { sessionRolesFromPayload } from '@/lib/sso/owner';
+
+function safeRedirectPath(redirectParam: string | null): string {
+  const redirect = redirectParam?.trim() || '/';
+  if (!redirect.startsWith('/') || redirect.startsWith('//') || redirect.includes('\\')) {
+    return '/';
+  }
+  return redirect;
+}
+
+function publicAppOrigin(request: NextRequest): string {
+  const configured = process.env.NEXT_PUBLIC_APP_URL?.trim() || '';
+  if (configured) return configured.replace(/\/+$/, '');
+  const forwardedHost = request.headers.get('x-forwarded-host');
+  const forwardedProto = request.headers.get('x-forwarded-proto') || 'https';
+  if (forwardedHost) return `${forwardedProto}://${forwardedHost}`;
+  return request.nextUrl.origin;
+}
+
+/**
+ * GET /api/access-code/sso?token=...&redirect=/
+ *
+ * Redeems a one-time Space Agent launch JWT and sets `openmaic_session`.
+ */
+export async function GET(request: NextRequest) {
+  const launchSecret = process.env.MAIC_LAUNCH_SECRET?.trim();
+  if (!launchSecret) {
+    return NextResponse.json(
+      { success: false, error: 'SSO not configured (MAIC_LAUNCH_SECRET missing)' },
+      { status: 503 },
+    );
+  }
+
+  const token = request.nextUrl.searchParams.get('token');
+  if (!token) {
+    return NextResponse.json(
+      { success: false, error: 'Missing token query parameter' },
+      { status: 400 },
+    );
+  }
+
+  const verified = verifyHs256Jwt(token, launchSecret);
+  if (!verified.ok) {
+    return NextResponse.json(
+      { success: false, error: `Invalid launch token: ${verified.reason}` },
+      { status: 401 },
+    );
+  }
+
+  const payload = verified.payload;
+  if (payload.iss !== LAUNCH_ISSUER || payload.aud !== LAUNCH_AUDIENCE) {
+    return NextResponse.json(
+      { success: false, error: 'Invalid launch token issuer or audience' },
+      { status: 401 },
+    );
+  }
+  if (typeof payload.sub !== 'string' || !payload.sub.trim()) {
+    return NextResponse.json(
+      { success: false, error: 'Launch token missing sub' },
+      { status: 401 },
+    );
+  }
+
+  const launchJti = typeof payload.jti === 'string' ? payload.jti : '';
+  if (launchJti && isJtiRevoked(launchJti)) {
+    return NextResponse.json(
+      { success: false, error: 'Launch token already used or revoked' },
+      { status: 401 },
+    );
+  }
+
+  const sessionToken = mintSessionJwtFromLaunchPayload(payload, launchSecret);
+  const redirectPath = safeRedirectPath(request.nextUrl.searchParams.get('redirect'));
+  if (launchJti) revokeJti(launchJti);
+
+  const response = NextResponse.redirect(new URL(redirectPath, publicAppOrigin(request)), 307);
+  response.cookies.set(SESSION_COOKIE_NAME, sessionToken, buildSessionCookieOptions());
+  response.headers.set(
+    'x-maic-role-resolved',
+    resolvePrimaryRole(sessionRolesFromPayload(payload)),
+  );
+  return response;
+}
