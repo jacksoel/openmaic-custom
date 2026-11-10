@@ -421,6 +421,19 @@ async function validateBootConfiguration(): Promise<void> {
   //
   // A registration that throws stops the process too, reported as a startup
   // failure with its stack (it is host code, not a setting).
+  // Space Agent SSO, when this deployment has a launch secret. Registered
+  // before validation: OWNER_SINGLE_USER=true would ignore the session and is
+  // refused. Anonymous visitors are not a second owner (anonymousFallback off).
+  if (process.env.MAIC_LAUNCH_SECRET?.trim()) {
+    const { configureOwnerAuthentication } = await import('@/lib/server/identity');
+    const { spaceAgentSessionMethod } =
+      await import('@/lib/server/identity/host/space-agent-session');
+    configureOwnerAuthentication({
+      methods: [spaceAgentSessionMethod()],
+      anonymousFallback: false,
+    });
+  }
+
   const { validateOwnerIdentityConfiguration } = await import('@/lib/server/identity/registry');
   runConfigurationCheck(validateOwnerIdentityConfiguration);
 
