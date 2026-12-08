@@ -270,6 +270,7 @@ describe.skipIf(!contractUrl)('legacy classroom import on PostgreSQL', () => {
       failed: 0,
       mediaStored: 3,
       mediaMissing: 2,
+      published: 0,
     });
 
     const document = await ownerStore(pool, OWNER).loadDocument('legacy01');

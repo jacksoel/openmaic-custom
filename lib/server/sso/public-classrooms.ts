@@ -16,8 +16,12 @@ interface PublicClassroomRow extends Record<string, unknown> {
   owner_id: string;
 }
 
+const ENSURE_CATALOG_INSTRUCTOR_SQL =
+  'ALTER TABLE stage_meta ADD COLUMN IF NOT EXISTS catalog_instructor TEXT';
+
 const PUBLIC_CLASSROOMS_SQL = `
-  SELECT d.id, d.name, m.owner_id
+  SELECT d.id, d.name,
+         COALESCE(NULLIF(btrim(m.catalog_instructor), ''), m.owner_id) AS owner_id
     FROM stage_meta m
     JOIN document_stages d ON d.id = m.stage_id
    WHERE m.is_public = true
@@ -27,6 +31,7 @@ const PUBLIC_CLASSROOMS_SQL = `
 
 export async function listPublicClassrooms(): Promise<PublicClassroom[]> {
   const db = await getStageAccessDb();
+  await db.query(ENSURE_CATALOG_INSTRUCTOR_SQL);
   const result = await db.query<PublicClassroomRow>(PUBLIC_CLASSROOMS_SQL);
   return rowsToPublicClassrooms(result.rows);
 }

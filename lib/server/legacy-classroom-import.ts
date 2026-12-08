@@ -67,6 +67,7 @@ import {
   isValidClassroomId,
 } from '@/lib/server/classroom-storage';
 import { resolveFixedOwnerId } from '@/lib/server/identity/registry';
+import { legacyClassroomCatalog } from '@/lib/sso/legacy-catalog';
 import { slideMediaReferenceSlots } from '@/lib/media/slide-media-slots';
 import { isGeneratedMediaPlaceholder } from '@/lib/media/media-ref';
 import { storeGeneratedAsset, type GeneratedAssetKind } from '@/lib/server/store-generated-asset';
@@ -102,6 +103,27 @@ export function resolveLegacyClassroomOwner(): string {
   return resolveFixedOwnerId() ?? LEGACY_CLASSROOM_OWNER_ID;
 }
 
+const ENSURE_CATALOG_INSTRUCTOR_SQL =
+  'ALTER TABLE stage_meta ADD COLUMN IF NOT EXISTS catalog_instructor TEXT';
+
+/** Publish one imported file classroom into the launch catalog. */
+export async function publishLegacyClassroomCatalog(
+  queryable: Queryable,
+  stageId: string,
+  catalog: { publish: boolean; instructor: string | null },
+): Promise<void> {
+  if (!catalog.publish) return;
+  await queryable.query(ENSURE_CATALOG_INSTRUCTOR_SQL);
+  await queryable.query(
+    `UPDATE stage_meta
+        SET is_public = true,
+            published_at = $2,
+            catalog_instructor = $3
+      WHERE stage_id = $1 AND deleted_at IS NULL`,
+    [stageId, Date.now(), catalog.instructor],
+  );
+}
+
 export interface LegacyClassroomImportSummary {
   /** Classroom files found in the directory. */
   found: number;
@@ -115,6 +137,8 @@ export interface LegacyClassroomImportSummary {
   mediaStored: number;
   /** References whose file was not on disk. */
   mediaMissing: number;
+  /** Imported classrooms published to the Space Agent launch catalog. */
+  published: number;
   /**
    * Why the run ended before reaching every classroom, if it did: another
    * instance holds the import lock, the owner's asset store is full, or the
@@ -308,7 +332,13 @@ function describeIssues(issues: readonly { path: string; message: string }[]): s
 async function readLegacyClassroom(
   filePath: string,
   legacyId: string,
-): Promise<{ document: { stage: Stage; scenes: Scene[] } } | { skip: string }> {
+): Promise<
+  | {
+      document: { stage: Stage; scenes: Scene[] };
+      catalog: { publish: boolean; instructor: string | null };
+    }
+  | { skip: string }
+> {
   const raw = await fs.readFile(filePath, 'utf-8');
   let parsed: unknown;
   try {
@@ -324,6 +354,7 @@ async function readLegacyClassroom(
   if (!data.stage || typeof data.stage !== 'object' || !Array.isArray(data.scenes)) {
     return { skip: 'missing stage or scenes' };
   }
+  const catalog = legacyClassroomCatalog(data);
   // The file name is the id links carry; the document follows it.
   const { currentSceneId: _deviceState, ...stageFields } = data.stage as Stage & {
     currentSceneId?: unknown;
@@ -338,7 +369,7 @@ async function readLegacyClassroom(
       return { skip: `invalid scene ${index} (${describeIssues(check.errors)})` };
     }
   }
-  return { document: structuredClone({ stage, scenes }) };
+  return { document: structuredClone({ stage, scenes }), catalog };
 }
 
 /**
@@ -401,6 +432,7 @@ export async function importLegacyClassrooms(
     failed: 0,
     mediaStored: 0,
     mediaMissing: 0,
+    published: 0,
   };
 
   let entries: string[];
@@ -504,6 +536,10 @@ export async function importLegacyClassrooms(
                 }),
             },
           );
+          if (read.catalog.publish) {
+            await publishLegacyClassroomCatalog(queryable, legacyId, read.catalog);
+            summary.published += 1;
+          }
           summary.mediaStored += media.stored;
           summary.mediaMissing += media.missing;
           summary.imported += 1;
@@ -556,7 +592,8 @@ export async function importLegacyClassrooms(
   log.info(
     `Legacy classrooms in ${directory}: ${summary.found} found, ${summary.imported} imported, ` +
       `${summary.alreadySettled} already settled, ${summary.skipped} skipped, ` +
-      `${summary.failed} failed (media: ${summary.mediaStored} stored, ` +
+      `${summary.failed} failed, ${summary.published} published ` +
+      `(media: ${summary.mediaStored} stored, ` +
       `${summary.mediaMissing} missing) for owner ${ownerId}. ` +
       (isLegacyClassroomImportComplete(summary)
         ? 'Nothing is pending. Keep the directory in place: imported classrooms may still ' +
